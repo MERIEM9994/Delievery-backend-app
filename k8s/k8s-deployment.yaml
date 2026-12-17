@@ -1,6 +1,6 @@
 # =====================================================================
 # Déploiement Kubernetes complet : delivery-service + PostgreSQL
-# + Prometheus + Grafana 
+# + Prometheus + Grafana (un seul fichier)
 # Usage : kubectl apply -f k8s-deployment.yaml
 # =====================================================================
 
@@ -237,8 +237,24 @@ spec:
       targetPort: 9090
 ---
 # ---------------------------------------------------------------------
-# 6. GRAFANA : PVC + Deployment + Service
+# 6. GRAFANA : ConfigMap (source Prometheus) + PVC + Deployment + Service
 # ---------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: nextrack
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -273,10 +289,17 @@ spec:
           volumeMounts:
             - name: grafana-data
               mountPath: /var/lib/grafana
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources/datasources.yaml
+              subPath: datasources.yaml
+              readOnly: true
       volumes:
         - name: grafana-data
           persistentVolumeClaim:
             claimName: grafana-data
+        - name: datasources
+          configMap:
+            name: grafana-datasources
 ---
 apiVersion: v1
 kind: Service
