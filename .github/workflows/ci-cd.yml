@@ -1,0 +1,236 @@
+# =====================================================================
+# CI/CD delivery-service
+# build -> test + validation monitoring -> sonarcloud
+#       -> deploy-test (image construite dans le pipeline, sans Docker Hub)
+# Emplacement : .github/workflows/ci-cd.yml
+# =====================================================================
+name: CI/CD delivery-service
+
+on:
+  push:
+    branches: [main]            # change en "master" si ta branche s'appelle ainsi
+  pull_request:
+    branches: [main]
+  workflow_dispatch:            # permet de lancer à la main depuis l'onglet Actions
+
+# Annule l'exécution précédente si on repousse sur la même branche
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "21"
+  # >>> À REMPLACER par les valeurs de ton projet SonarCloud <<<
+  SONAR_ORGANIZATION: "meriem9994"
+  SONAR_PROJECT_KEY: "MERIEM9994_Delievery-backend-app"
+
+jobs:
+  # -------------------------------------------------------------------
+  # 1. BUILD : compile et package l'application (sans les tests)
+  # -------------------------------------------------------------------
+  build:
+    name: 1 - Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Compiler et packager
+        run: mvn -B -DskipTests package
+
+  # -------------------------------------------------------------------
+  # 2. TEST : lance les tests avec une vraie base PostgreSQL
+  # -------------------------------------------------------------------
+  test:
+    name: 2 - Tests
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: delivery_db
+          POSTGRES_USER: delivery_user
+          POSTGRES_PASSWORD: delivery_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U delivery_user -d delivery_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Lancer les tests
+        run: mvn -B verify
+        env:
+          DB_URL: jdbc:postgresql://localhost:5432/delivery_db
+          DB_USER: delivery_user
+          DB_PASSWORD: delivery_pass
+
+      # On garde target/ (classes compilées + rapports) pour l'analyse Sonar
+      - name: Sauvegarder target/ pour SonarCloud
+        uses: actions/upload-artifact@v4
+        with:
+          name: target
+          path: target
+          retention-days: 1
+
+  # -------------------------------------------------------------------
+  # 2b. VALIDATION MONITORING : vérifie la config Prometheus et les
+  #     manifestes Kubernetes avant d'aller plus loin
+  # -------------------------------------------------------------------
+  validate-monitoring:
+    name: 2b - Validation Prometheus et manifestes K8s
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Valider prometheus.yml avec promtool
+        run: |
+          docker run --rm \
+            -v "$PWD/monitoring/prometheus:/cfg:ro" \
+            --entrypoint promtool \
+            prom/prometheus:v2.54.1 check config /cfg/prometheus.yml
+
+      - name: Valider k8s-deployment.yaml avec kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary k8s/k8s-deployment.yaml
+
+  # -------------------------------------------------------------------
+  # 3. SONARCLOUD : analyse de la qualité du code
+  # -------------------------------------------------------------------
+  sonarcloud:
+    name: 3 - SonarCloud
+    needs: [test, validate-monitoring]
+    runs-on: ubuntu-latest
+    # Dependabot n'a pas accès aux secrets normaux : on saute l'analyse pour ses PR
+    if: github.actor != 'dependabot[bot]'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # historique complet, nécessaire à Sonar
+
+      - name: Installer Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Récupérer target/
+        uses: actions/download-artifact@v4
+        with:
+          name: target
+          path: target
+
+      - name: Cache Sonar
+        uses: actions/cache@v4
+        with:
+          path: ~/.sonar/cache
+          key: sonar-${{ runner.os }}
+          restore-keys: sonar-${{ runner.os }}
+
+      - name: Analyse SonarCloud
+        run: >
+          mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
+          -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }}
+          -Dsonar.organization=${{ env.SONAR_ORGANIZATION }}
+          -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.qualitygate.wait=true
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  # -------------------------------------------------------------------
+  # 4. DEPLOY-TEST : construit l'image, la charge dans un cluster Kubernetes
+  #    (kind) éphémère créé dans le runner, déploie, puis vérifie que tout répond
+  # -------------------------------------------------------------------
+  deploy-test:
+    name: 4 - Déploiement environnement test
+    needs: sonarcloud
+    runs-on: ubuntu-latest
+    environment: test             # environnement GitHub "test" (à créer dans Settings)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Construire l'image Docker (locale, non publiée)
+        run: docker build -t delivery-service:ci .
+
+      - name: Créer un cluster Kubernetes (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: delivery-test
+
+      - name: Charger l'image dans le cluster
+        run: kind load docker-image delivery-service:ci --name delivery-test
+
+      - name: Utiliser l'image locale dans le manifeste
+        run: |
+          sed -i "s|image: delivery-service:1.0.0|image: delivery-service:ci|" k8s/k8s-deployment.yaml
+          grep "image:" k8s/k8s-deployment.yaml
+
+      - name: Déployer
+        run: kubectl apply -f k8s/k8s-deployment.yaml
+
+      - name: Attendre que tout soit prêt
+        run: |
+          kubectl rollout status statefulset/delivery-db -n nextrack --timeout=180s
+          kubectl rollout status deployment/delivery-service -n nextrack --timeout=300s
+          kubectl rollout status deployment/prometheus -n nextrack --timeout=180s
+          kubectl rollout status deployment/grafana -n nextrack --timeout=180s
+
+      - name: Tests de fumée (application, Prometheus, Grafana)
+        run: |
+          kubectl port-forward svc/delivery-service 8090:8090 -n nextrack &
+          kubectl port-forward svc/prometheus 9090:9090 -n nextrack &
+          kubectl port-forward svc/grafana 3000:3000 -n nextrack &
+          sleep 8
+
+          echo "--- Application ---"
+          curl -f http://localhost:8090/actuator/health/readiness
+          curl -f http://localhost:8090/api/deliveries
+          curl -f http://localhost:8090/actuator/prometheus > /dev/null
+
+          echo "--- Prometheus : le target delivery-service doit être UP ---"
+          OK=false
+          for i in $(seq 1 12); do
+            if curl -s 'http://localhost:9090/api/v1/query?query=up%7Bjob%3D%22delivery-service%22%7D' | grep -q '"1"\]'; then
+              OK=true
+              break
+            fi
+            echo "Tentative $i/12 : pas encore UP, nouvel essai dans 10s"
+            sleep 10
+          done
+          test "$OK" = "true"
+          echo "Prometheus scrape bien delivery-service"
+
+          echo "--- Grafana : santé + connexion à Prometheus ---"
+          curl -f http://localhost:3000/api/health
+          curl -f -u admin:admin http://localhost:3000/api/datasources/uid/prometheus/health
+
+      - name: Diagnostic en cas d'échec
+        if: failure()
+        run: |
+          kubectl get pods -n nextrack
+          kubectl describe pods -n nextrack
+          kubectl logs deployment/delivery-service -n nextrack --tail=100 || true
+          kubectl logs statefulset/delivery-db -n nextrack --tail=50 || true
