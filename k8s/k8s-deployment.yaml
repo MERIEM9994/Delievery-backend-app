@@ -1,0 +1,292 @@
+# =====================================================================
+# Déploiement Kubernetes complet : delivery-service + PostgreSQL
+# + Prometheus + Grafana 
+# Usage : kubectl apply -f k8s-deployment.yaml
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# 1. NAMESPACE (doit être créé en premier)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nextrack
+---
+# ---------------------------------------------------------------------
+# 2. SECRET : identifiants de la base (remplace les environment du compose)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: delivery-db-secret
+  namespace: nextrack
+type: Opaque
+stringData:
+  POSTGRES_DB: delivery_db
+  POSTGRES_USER: delivery_user
+  POSTGRES_PASSWORD: delivery_pass
+---
+# ---------------------------------------------------------------------
+# 3. POSTGRESQL : Service + StatefulSet (avec volume persistant)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: delivery-db            # même nom que dans DB_URL
+  namespace: nextrack
+spec:
+  selector:
+    app: delivery-db
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: delivery-db
+  namespace: nextrack
+spec:
+  serviceName: delivery-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: delivery-db
+  template:
+    metadata:
+      labels:
+        app: delivery-db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: delivery-db-secret
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: delivery-db-data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:               # remplace le healthcheck du compose
+            exec:
+              command: ["pg_isready", "-U", "delivery_user", "-d", "delivery_db"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 5
+  volumeClaimTemplates:
+    - metadata:
+        name: delivery-db-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+# ---------------------------------------------------------------------
+# 4. DELIVERY-SERVICE : ConfigMap + Deployment + Service
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: delivery-service-config
+  namespace: nextrack
+data:
+  DB_URL: jdbc:postgresql://delivery-db:5432/delivery_db
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delivery-service
+  namespace: nextrack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: delivery-service
+  template:
+    metadata:
+      labels:
+        app: delivery-service
+    spec:
+      containers:
+        - name: delivery-service
+          image: delivery-service:1.0.0     # à builder localement (voir explications)
+          imagePullPolicy: IfNotPresent     # ne pas chercher l'image sur Internet
+          ports:
+            - containerPort: 8090
+          env:
+            - name: DB_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: delivery-service-config
+                  key: DB_URL
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: delivery-db-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: delivery-db-secret
+                  key: POSTGRES_PASSWORD
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8090
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8090
+            initialDelaySeconds: 40
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              memory: 768Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delivery-service       # même nom que dans prometheus.yml
+  namespace: nextrack
+spec:
+  type: ClusterIP
+  selector:
+    app: delivery-service
+  ports:
+    - port: 8090
+      targetPort: 8090
+---
+# ---------------------------------------------------------------------
+# 5. PROMETHEUS : ConfigMap (prometheus.yml) + Deployment + Service
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: nextrack
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    scrape_configs:
+      - job_name: 'delivery-service'
+        metrics_path: '/actuator/prometheus'
+        static_configs:
+          - targets: ['delivery-service:8090']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: nextrack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v2.54.1
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+        - name: data
+          emptyDir: {}          # données perdues si le pod redémarre (OK en dev)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: nextrack
+spec:
+  type: ClusterIP
+  selector:
+    app: prometheus
+  ports:
+    - port: 9090
+      targetPort: 9090
+---
+# ---------------------------------------------------------------------
+# 6. GRAFANA : PVC + Deployment + Service
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: nextrack
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: nextrack
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:11.2.0
+          ports:
+            - containerPort: 3000
+          volumeMounts:
+            - name: grafana-data
+              mountPath: /var/lib/grafana
+      volumes:
+        - name: grafana-data
+          persistentVolumeClaim:
+            claimName: grafana-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: nextrack
+spec:
+  type: ClusterIP
+  selector:
+    app: grafana
+  ports:
+    - port: 3000
+      targetPort: 3000
