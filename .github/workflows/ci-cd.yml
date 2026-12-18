@@ -124,7 +124,7 @@ jobs:
     name: 4 - Déploiement environnement test
   
     runs-on: ubuntu-latest
-    environment: test             # environnement GitHub "test" (à créer dans Settings)
+    environment: test             # environnement GitHub "test" 
     steps:
       - uses: actions/checkout@v4
 
