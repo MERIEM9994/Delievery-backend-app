@@ -85,7 +85,7 @@ jobs:
 
       # On garde target/ (classes compilées + rapports) pour l'analyse Sonar
       - name: Sauvegarder target/ pour SonarCloud
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: target
           path: target
