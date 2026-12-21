@@ -33,7 +33,7 @@ jobs:
     name: 1 - Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Installer Java 21
         uses: actions/setup-java@v4
@@ -67,7 +67,7 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Installer Java 21
         uses: actions/setup-java@v4
@@ -100,7 +100,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Valider prometheus.yml avec promtool
         run: |
@@ -126,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: test             # environnement GitHub "test" 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Construire l'image Docker (locale, non publiée)
         run: docker build -t delivery-service:ci .
